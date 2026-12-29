@@ -421,6 +421,38 @@ impl Window {
                     }
                 });
             }
+            "custom" | "custom-save" => {
+                let (app, mics) = (self.app.clone(), self.mics.clone().unwrap_or_default());
+                let (name, api, url, model, key, transcribe, transcribe_model, live) = (s("name").to_string(), s("api").to_string(), s("url").to_string(), s("model").to_string(), s("key").to_string(), s("transcribe").to_string(), s("transcribe_model").to_string(), s("live").to_string());
+                let verify = m["do"] == "custom";
+                self.later(async move {
+                    let first = !app.accounts().ready();
+                    match app.accounts().connect_custom(&name, &api, &url, &model, &key, &transcribe, &transcribe_model, &live, verify).await {
+                        Ok(()) => connected(&app, &mics, "custom", first),
+                        Err(why) => json!({"say": "failed", "why": why}),
+                    }
+                });
+            }
+            "models" => {
+                let (app, url, key) = (self.app.clone(), s("url").to_string(), s("key").to_string());
+                self.later(async move {
+                    let key = if key.trim().is_empty() { app.accounts().saved_custom_key() } else { key };
+                    match crate::accounts::list_models(&url, &key).await {
+                        Ok(models) => json!({"say": "custom-models", "models": models}),
+                        Err(why) => json!({"say": "custom-models", "why": why}),
+                    }
+                });
+            }
+            "tmodels" => {
+                let (app, url, key) = (self.app.clone(), s("url").to_string(), s("key").to_string());
+                self.later(async move {
+                    let key = if key.trim().is_empty() { app.accounts().saved_custom_key() } else { key };
+                    match crate::accounts::list_transcribe_models(&url, &key).await {
+                        Ok(models) => json!({"say": "custom-tmodels", "models": models}),
+                        Err(why) => json!({"say": "custom-tmodels", "why": why}),
+                    }
+                });
+            }
             "login" => {
                 if let Some(login) = self.login.take() {
                     login.abort();

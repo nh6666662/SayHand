@@ -138,7 +138,7 @@ pub enum AuthMode {
 
 /// The only address a ChatGPT token may be sent to.
 pub const OPENAI_URL: &str = "https://api.openai.com/v1";
-const DEEPSEEK_URL: &str = "https://api.deepseek.com";
+pub const DEEPSEEK_URL: &str = "https://api.deepseek.com";
 
 lines!(ProviderLines {
     api: String,
@@ -162,6 +162,10 @@ lines!(ProviderLines {
     key_env: String,
     live: String,
     transcribe: String,
+    transcribe_url: String,
+    transcribe_key_env: String,
+    transcribe_model: String,
+    transcribe_streaming_model: String,
     price: Price,
 });
 
@@ -199,6 +203,14 @@ pub struct Provider {
     pub live: String,
     /// Who writes down what is said, unless `live` is a model that listens by itself.
     pub transcribe: String,
+    /// The address and the key of the service that writes down what is said, when it is not this provider's own: a named provider that wants
+    /// OpenAI's or DeepSeek's own speech service.
+    pub transcribe_url: Option<String>,
+    pub transcribe_key_env: Option<String>,
+    /// The model this provider writes down what is said with, when it is not the usual one (`gpt-transcribe` / `asr`).
+    pub transcribe_model: Option<String>,
+    /// The model that writes along while the key is held. Some(""): none, the whole recording is sent at the pause.
+    pub transcribe_streaming_model: Option<String>,
     pub price: Price,
     /// The strict address has turned us down, and the usual one has not.
     pub loose: Arc<AtomicBool>,
@@ -216,11 +228,11 @@ impl Provider {
         match api {
             Api::OpenAi => Self {
                 name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), think: s("medium"), tier: s("fast"), small_height: 600, halves: false, show_press: false, second_look: false, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 32_000,
-                url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(),
+                url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: String::new(), transcribe: s(OPENAI), transcribe_url: None, transcribe_key_env: None, transcribe_model: None, transcribe_streaming_model: None, price: Price::default(), loose: Arc::default(),
             },
             Api::DeepSeek => Self {
                 name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, second_look: true, ahead: true, twice: true, plain_after_ms: 4000, keep_tokens: 48_000,
-                url: s(DEEPSEEK_URL), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(), loose: Arc::default(),
+                url: s(DEEPSEEK_URL), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), transcribe_url: None, transcribe_key_env: None, transcribe_model: None, transcribe_streaming_model: None, price: Price::default(), loose: Arc::default(),
             },
         }
     }
@@ -355,6 +367,11 @@ impl Config {
         Self::parse(include_str!("../defaults/settings.toml"), None).and_then(|c| c.settle(None)).expect("the settings that come with the program")
     }
 
+    /// What the program makes of settings that are not in a file (yet).
+    pub fn from_text(text: &str) -> Result<Self> {
+        Self::parse(text, None).and_then(|c| c.settle(None)).map_err(|e| anyhow::anyhow!("{}", e.trim_end()))
+    }
+
     /// `provider`, `auth`: what the command line says, whatever is in the file.
     pub fn load(path: &Path, provider: Option<&str>, auth: Option<AuthMode>) -> Result<Self> {
         let text = read_text(path)?;
@@ -430,6 +447,10 @@ impl Config {
             key_env: l.key_env.unwrap_or(base.key_env),
             live: l.live.unwrap_or(base.live).trim().into(),
             transcribe: l.transcribe.unwrap_or(base.transcribe),
+            transcribe_url: l.transcribe_url.filter(|s| !s.trim().is_empty()),
+            transcribe_key_env: l.transcribe_key_env.filter(|s| !s.trim().is_empty()),
+            transcribe_model: l.transcribe_model.filter(|s| !s.trim().is_empty()),
+            transcribe_streaming_model: l.transcribe_streaming_model,
             price: l.price.unwrap_or(base.price),
             loose: base.loose,
         })
@@ -451,6 +472,7 @@ impl Config {
             return None;
         }
         let l = &self.live;
+        // the model that listens by itself goes the same way as the provider of the same maker: a named provider uses its own address and key
         let home = if self.provider.api == Api::OpenAi { self.provider.clone() } else { self.named(OPENAI).unwrap_or_default() };
         (!self.provider.live.is_empty()).then(|| Live {
             model: self.provider.live.clone(),
@@ -468,17 +490,32 @@ impl Config {
         let name = self.provider.transcribe.trim();
         let api = Api::named(name).ok_or_else(|| format!("[provider.{}] transcribe = \"{name}\" 不支持，可用：{OPENAI}、{DEEPSEEK}", self.provider.name))?;
         let l = self.transcribe.iter().find(|(n, _)| n.trim().eq_ignore_ascii_case(name)).map(|(_, l)| l.clone()).unwrap_or_default();
-        let home = if self.provider.api == api { self.provider.clone() } else { self.named(api.name())? };
-        let (model, usd, streaming) = if api == Api::OpenAi { ("gpt-transcribe", 0.27, "gpt-live-transcribe") } else { ("asr", 0.058, "") };
+        let same = self.provider.api == api;
+        let home = if same { self.provider.clone() } else { self.named(api.name())? };
+        // a named provider can still have OpenAI's or DeepSeek's own service write down what is said, at their own address and with their own key
+        let (home_url, home_key) = if same {
+            (self.provider.transcribe_url.clone().unwrap_or_else(|| home.url.clone()), self.provider.transcribe_key_env.clone().unwrap_or_else(|| home.key_env.clone()))
+        } else {
+            (home.url, home.key_env)
+        };
+        let (default_model, usd, default_streaming) = if api == Api::OpenAi { ("gpt-transcribe", 0.27, "gpt-live-transcribe") } else { ("asr", 0.058, "") };
+        let model = l.model.or_else(|| same.then(|| self.provider.transcribe_model.clone()).flatten()).unwrap_or(default_model.into());
+        let streaming = match l.streaming_model {
+            Some(m) => m,
+            None if same && self.provider.transcribe_streaming_model.is_some() => self.provider.transcribe_streaming_model.clone().unwrap_or_default(),
+            // a provider that names its own model for the whole recording is not asked for the streaming one unless it names that too
+            None if same && self.provider.transcribe_model.is_some() => String::new(),
+            None => default_streaming.into(),
+        };
         Ok(Transcribe {
             api,
-            model: l.model.unwrap_or(model.into()),
-            url: l.url.unwrap_or(home.url),
-            key_env: l.key_env.unwrap_or(home.key_env),
+            model,
+            url: l.url.unwrap_or(home_url),
+            key_env: l.key_env.unwrap_or(home_key),
             languages: l.languages.unwrap_or_default(),
             keywords: l.keywords.unwrap_or_default(),
             usd_per_hour: l.usd_per_hour.unwrap_or(usd),
-            streaming_model: l.streaming_model.unwrap_or(streaming.into()).trim().into(),
+            streaming_model: streaming.trim().into(),
             streaming_delay: l.streaming_delay.unwrap_or("low".into()),
             streaming_usd_per_hour: l.streaming_usd_per_hour.unwrap_or(1.02),
         })
@@ -844,6 +881,38 @@ mod tests {
         assert!(read(&luna.replace("api = \"openai\"\n", "")).unwrap_err().contains("api 应为"));
         assert!(read("[model]\nprovider = \"Claude\"").unwrap_err().contains("deepseek、openai"));
         assert!(read(&luna.replace("cheap", "a/b")).unwrap_err().contains("prompts/"));
+    }
+
+    #[test]
+    fn a_named_provider_can_be_heard_by_itself_or_by_openai_or_deepseek() {
+        let base = "[model]\nprovider = \"cheap\"\n[provider.cheap]\napi = \"openai\"\nurl = \"https://x/v1\"\nkey_env = \"CHEAP_KEY\"\nmodel = \"m\"\n";
+        // by itself: transcription at the provider's own address and key
+        let c = read(base).unwrap();
+        let s = c.transcriber().unwrap();
+        assert_eq!((s.url.as_str(), s.key_env.as_str()), ("https://x/v1", "CHEAP_KEY"));
+        // a model of its own for writing speech down, with no streaming model that a relay would not know
+        let c = read(&format!("{base}transcribe_model = \"codex/codex-transcribe\"\n")).unwrap();
+        let s = c.transcriber().unwrap();
+        assert_eq!((s.model.as_str(), s.streaming_model.as_str()), ("codex/codex-transcribe", ""));
+        // OpenAI's own service for a named OpenAI provider takes its own address and key
+        let c = read(&format!("{base}transcribe = \"openai\"\ntranscribe_url = \"{OPENAI_URL}\"\ntranscribe_key_env = \"OPENAI_API_KEY\"\n")).unwrap();
+        let s = c.transcriber().unwrap();
+        assert_eq!((s.url.as_str(), s.key_env.as_str()), (OPENAI_URL, "OPENAI_API_KEY"));
+        // and the always-on model goes the same way as the named provider itself
+        let c = read(&format!("{base}live = \"gpt-live-1.2\"\n")).unwrap();
+        let l = c.duplex().unwrap();
+        assert_eq!((l.url.as_str(), l.key_env.as_str()), ("https://x/v1", "CHEAP_KEY"));
+        // DeepSeek's own service is another maker, so it needs nothing else written down
+        let c = read(&format!("{base}transcribe = \"deepseek\"\n")).unwrap();
+        let s = c.transcriber().unwrap();
+        assert_eq!((s.url.as_str(), s.key_env.as_str()), (DEEPSEEK_URL, "DEEPSEEK_API_KEY"));
+        // a named DeepSeek provider that listens all the time keeps its own words, unless told otherwise
+        let d = "[model]\nprovider = \"cheap\"\n[provider.cheap]\napi = \"deepseek\"\nurl = \"https://x/v1\"\nkey_env = \"CHEAP_KEY\"\nmodel = \"m\"\n";
+        let c = read(&format!("{d}live = \"deepseek\"\n")).unwrap();
+        assert!(c.hears_all() && c.transcriber().unwrap().url == "https://x/v1");
+        let c = read(&format!("{d}transcribe = \"deepseek\"\ntranscribe_url = \"{DEEPSEEK_URL}\"\ntranscribe_key_env = \"DEEPSEEK_API_KEY\"\n")).unwrap();
+        let s = c.transcriber().unwrap();
+        assert_eq!((s.url.as_str(), s.key_env.as_str()), (DEEPSEEK_URL, "DEEPSEEK_API_KEY"));
     }
 
     #[test]

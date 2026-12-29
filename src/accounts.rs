@@ -1,9 +1,9 @@
 //! What the settings window shows and changes: the accounts, which of them is used, and how the user is heard. Everything else is in the
 //! settings file. Keys are kept apart from it, see `key::Safe`, and so is what is known about the user, see `memory`.
-use crate::config::{Api, AuthMode, Config, DEEPSEEK, FAST, GPT_LIVE, Lang, OPENAI, Provider, STANDARD, Speed, with_line};
+use crate::config::{Api, AuthMode, Config, DEEPSEEK, DEEPSEEK_URL, FAST, GPT_LIVE, Lang, OPENAI, OPENAI_URL, Provider, STANDARD, Speed, with_line};
 use crate::key::{Key, Safe};
 use crate::memory::{self, Memory};
-use crate::prompts::{Home, read_text, write_text};
+use crate::prompts::{Home, LIVE, read_text, write_text};
 use crate::ui::t;
 use crate::{chatgpt, keys};
 use anyhow::{Context, Result, anyhow};
@@ -139,6 +139,21 @@ fn hear_with(who: Who) -> Lines {
     l
 }
 
+/// The variable a key of a provider the user has named is kept in.
+fn custom_key_env(name: &str) -> String {
+    let own: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
+    format!("SAYHAND_{own}_API_KEY")
+}
+
+/// A name the settings can hold, as a section and a folder for its prompts, and not one that is already taken.
+fn custom_name(name: &str) -> Result<(), String> {
+    let bad = name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') || Api::named(name).is_some() || name.eq_ignore_ascii_case(LIVE);
+    if bad {
+        return Err(t("名称只能含字母、数字、- 和 _，且不能与内置名称相同", "Use only letters, digits, - and _, and not a built-in name").into());
+    }
+    Ok(())
+}
+
 /// Whether the microphone is always open, for every provider there is: whoever changes the model goes on talking as before.
 fn talk(always: bool, cfg: &Config) -> Lines {
     let own = Some(cfg.provider.name.as_str()).filter(|n| Api::named(n).is_none());
@@ -187,6 +202,15 @@ impl Accounts {
         Config::load(&self.0.settings(), None, None).unwrap_or_else(|_| Config::delivered()).beside(&self.0.0)
     }
 
+    /// The saved key of a custom provider in use, for listing its models from the form when the key is left empty.
+    pub fn saved_custom_key(&self) -> String {
+        let cfg = self.config();
+        if Api::named(&cfg.provider.name).is_some() {
+            return String::new();
+        }
+        Safe::usual().and_then(|s| s.get(&cfg.provider.key_env)).unwrap_or_default()
+    }
+
     /// The account in use is there.
     pub fn ready(&self) -> bool {
         let cfg = self.config();
@@ -232,12 +256,32 @@ impl Accounts {
             rows.push(gives("speed", "speed", if [FAST, "priority"].contains(&cfg.provider.tier.as_str()) { "fast" } else { "normal" }, [["normal", "normal"], ["fast", "quick"]]));
         }
         rows.push(gives("pointer", "pointer", if cfg.mouse.speed == Speed::Slow { "slow" } else { "fast" }, [["slow", "slow"], ["fast", "fast"]]));
+        let own = Api::named(&cfg.provider.name).is_none();
+        // where speech stands for the named provider: itself, or one of the two makers' own services
+        let voice_now = if cfg.provider.transcribe.trim().eq_ignore_ascii_case(OPENAI) && (cfg.provider.api != Api::OpenAi || cfg.provider.transcribe_url.is_some()) {
+            "openai"
+        } else if cfg.provider.transcribe.trim().eq_ignore_ascii_case(DEEPSEEK) && (cfg.provider.api != Api::DeepSeek || cfg.provider.transcribe_url.is_some()) {
+            "deepseek"
+        } else {
+            "custom"
+        };
         json!({
             "use": if cfg.provider.api == Api::DeepSeek { "deepseek" } else { "gpt" },
             "gpt": account.name(),
             "registered": chatgpt::registered(),
             "voice": voice(&openai, has).map_or("", Who::name),
             "acc": {"deepseek": has.deepseek, "plan": has.plan, "api": has.api},
+            "custom": {
+                "on": own,
+                "name": if own { cfg.provider.name.as_str() } else { "" },
+                "api": cfg.provider.api.name(),
+                "url": if own { cfg.provider.url.as_str() } else { "" },
+                "model": if own { cfg.provider.model.as_str() } else { "" },
+                "transcribe": voice_now,
+                "transcribe_model": if own { cfg.provider.transcribe_model.as_deref().unwrap_or("") } else { "" },
+                "live": if cfg.provider.live.trim().is_empty() { "key" } else { "open" },
+                "has_key": own && cfg.key(&cfg.provider.key_env).is_ok(),
+            },
             "lang": cfg.lang().name(),
             "rows": rows,
             "talk": {
@@ -321,6 +365,86 @@ impl Accounts {
         keep().map_err(|e| format!("{e:#}"))
     }
 
+    /// Connect a provider the user has named: keep its key, write it into the settings and use it.
+    pub async fn connect_custom(&self, name: &str, api: &str, url: &str, model: &str, key: &str, transcribe: &str, transcribe_model: &str, live: &str, verify: bool) -> Result<(), String> {
+        let name = name.trim().to_ascii_lowercase();
+        let (api, url, model, key) = (api.trim(), url.trim().trim_end_matches('/'), model.trim(), key.trim());
+        let api = Api::named(api).ok_or_else(|| t("协议应为 openai 或 deepseek", "Protocol must be openai or deepseek"))?;
+        custom_name(&name)?;
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err(t("地址应以 https:// 或 http:// 开头", "Address must start with https:// or http://").into());
+        }
+        if model.is_empty() {
+            return Err(t("模型不能为空", "Model can’t be empty").into());
+        }
+        // who writes down what is said: this provider itself, or OpenAI's or DeepSeek's own service
+        let (voice, official) = match transcribe.trim().to_ascii_lowercase().as_str() {
+            "" | "custom" => (api.name().to_string(), None),
+            "openai" => (OPENAI.to_string(), Some(Api::OpenAi)),
+            "deepseek" => (DEEPSEEK.to_string(), Some(Api::DeepSeek)),
+            other => return Err(format!("语音识别不支持：{other}")),
+        };
+        let live_on = match live.trim() {
+            "" | "key" => false,
+            "open" => true,
+            other => return Err(format!("说话方式不支持：{other}")),
+        };
+        let live_value = match (live_on, api) {
+            (false, _) => "",
+            (true, Api::OpenAi) => GPT_LIVE,
+            (true, Api::DeepSeek) => DEEPSEEK,
+        };
+        // official speech runs at the maker's own address, with the key of that account
+        let (voice_url, voice_key_env) = match (official, api) {
+            (Some(Api::OpenAi), Api::OpenAi) => (OPENAI_URL, "OPENAI_API_KEY"),
+            (Some(Api::DeepSeek), Api::DeepSeek) => (DEEPSEEK_URL, "DEEPSEEK_API_KEY"),
+            _ => ("", ""),
+        };
+        // a model to write speech down with is for the provider's own speech service only
+        let voice_model = if official.is_none() { transcribe_model.trim() } else { "" };
+        let key_env = custom_key_env(&name);
+        // an empty key keeps the one already saved under this name, so settings can change without typing it again
+        let kept = if key.is_empty() { Some(self.config().key(&key_env).map_err(|_| t("请先填写 API Key", "Fill in the API key first").to_string())?) } else { None };
+        let fresh = if key.is_empty() { None } else { Some(Key::from(&key_env, key).map_err(|_| t(BAD_KEY.0, BAD_KEY.1))?) };
+        let section = format!("provider.{name}");
+        let lines: Lines = vec![
+            (section.clone(), "api", text(api.name())),
+            (section.clone(), "auth", text("api_key")),
+            (section.clone(), "url", text(url)),
+            (section.clone(), "model", text(model)),
+            (section.clone(), "key_env", text(&key_env)),
+            (section.clone(), "transcribe", text(&voice)),
+            (section.clone(), "transcribe_url", text(voice_url)),
+            (section.clone(), "transcribe_key_env", text(voice_key_env)),
+            (section.clone(), "transcribe_model", text(voice_model)),
+            (section.clone(), "live", text(live_value)),
+            ("model".into(), "provider", text(&name)),
+        ];
+        let path = self.0.settings();
+        let mut all = read_text(&path).map_err(|e| format!("{e:#}"))?;
+        for (at, k, v) in &lines {
+            all = with_line(&all, at.as_str(), *k, v.as_str())?;
+        }
+        // the file is only written when the program can read it back and the key is taken
+        let cfg = Config::from_text(&all).map_err(|e| format!("{e:#}"))?;
+        let p = cfg.named(&name)?;
+        let has = Has::of(&cfg);
+        if official == Some(Api::OpenAi) && !has.api {
+            return Err(t("这个语音识别要用 OpenAI 账号：请先在账号里连接 OpenAI API Key", "This speech service uses OpenAI: connect an OpenAI API key under Account first").into());
+        }
+        if official == Some(Api::DeepSeek) && !has.deepseek {
+            return Err(t("这个语音识别要用 DeepSeek 账号：请先在账号里连接 DeepSeek", "This speech service uses DeepSeek: connect a DeepSeek account first").into());
+        }
+        if verify {
+            let at_work = fresh.as_ref().or(kept.as_ref()).ok_or_else(|| t("请先填写 API Key", "Fill in the API key first").to_string())?;
+            try_custom(&p, at_work).await?;
+        }
+        if fresh.is_some() {
+            Safe::usual().context(NO_HOME).map_err(|e| format!("{e:#}"))?.put(&key_env, key).map_err(|e| format!("{e:#}"))?;
+        }
+        write_text(&path, &all).map_err(|e| format!("{e:#}"))
+    }
+
     /// The user has signed in with ChatGPT.
     pub fn signed_in(&self) -> Result<()> {
         self.write(use_it(Who::Plan))
@@ -363,6 +487,66 @@ async fn try_key(p: &Provider, key: &Key) -> Result<(), String> {
     let r = r.map_err(|_| t(NO_LINE.0, NO_LINE.1))?;
     let status = r.status();
     judged(status, &r.text().await.unwrap_or_default())
+}
+
+/// The models a provider offers, for the settings window.
+pub async fn list_models(url: &str, key: &str) -> Result<Vec<String>, String> {
+    models_at(url, key, "models").await
+}
+
+/// The models a provider writes down what is said with, when it tells them apart (as magpie does under `kind=transcription`).
+pub async fn list_transcribe_models(url: &str, key: &str) -> Result<Vec<String>, String> {
+    models_at(url, key, "models?kind=transcription").await
+}
+
+async fn models_at(url: &str, key: &str, path: &str) -> Result<Vec<String>, String> {
+    let url = url.trim().trim_end_matches('/');
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(t("请先填写地址（以 https:// 或 http:// 开头）", "Enter an address starting with https:// or http:// first").into());
+    }
+    let key = key.trim();
+    let mut r = client().map_err(|e| format!("{e:#}"))?.get(format!("{url}/{path}"));
+    if !key.is_empty() {
+        let k = Key::from("API_KEY", key).map_err(|_| t(BAD_KEY.0, BAD_KEY.1))?;
+        r = r.header("authorization", k.bearer());
+    }
+    let r = r.send().await.map_err(|_| t(NO_LINE.0, NO_LINE.1))?;
+    let status = r.status();
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        return Err(t(BAD_KEY.0, BAD_KEY.1).into());
+    }
+    let body = r.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(t("无法获取模型列表", "Can’t fetch the model list").into());
+    }
+    let v: Value = serde_json::from_str(&body).map_err(|_| t("返回的不是模型列表", "The answer isn’t a model list"))?;
+    Ok(models_of(&v))
+}
+
+/// Model names from the shapes a models answer usually has.
+fn models_of(v: &Value) -> Vec<String> {
+    let id = |m: &Value| m["id"].as_str().or_else(|| m["name"].as_str()).map(String::from);
+    let all: Vec<String> = match v {
+        Value::Array(a) => a.iter().filter_map(|m| m.as_str().map(String::from).or_else(|| id(m))).collect(),
+        _ => v["data"].as_array().or_else(|| v["models"].as_array()).map(|a| a.iter().filter_map(id).collect()).unwrap_or_default(),
+    };
+    let mut out: Vec<String> = Vec::new();
+    for m in all {
+        if !m.is_empty() && !out.contains(&m) && out.len() < 500 {
+            out.push(m);
+        }
+    }
+    out
+}
+
+/// Asks a provider the user has named for its models, which costs nothing. Some have no such list: only a rejected key counts.
+async fn try_custom(p: &Provider, key: &Key) -> Result<(), String> {
+    let r = async { client()?.get(p.at("models")).header("authorization", key.bearer()).send().await.map_err(anyhow::Error::from) }.await;
+    match r {
+        Ok(r) if r.status() == StatusCode::UNAUTHORIZED => Err(t(BAD_KEY.0, BAD_KEY.1).into()),
+        Ok(_) => Ok(()),
+        Err(_) => Err(t(NO_LINE.0, NO_LINE.1).into()),
+    }
 }
 
 fn judged(status: StatusCode, answer: &str) -> Result<(), String> {
@@ -473,6 +657,23 @@ mod tests {
         assert_eq!(instead(Who::Plan, Has { plan: false, ..all }), Some(Who::Api));
         assert_eq!(instead(Who::DeepSeek, Has { deepseek: true, ..Default::default() }), None);
         assert_eq!(instead(Who::Api, Has { deepseek: true, ..Default::default() }), Some(Who::DeepSeek));
+    }
+
+    #[test]
+    fn model_lists_are_read_in_their_usual_shapes() {
+        assert_eq!(models_of(&json!({"data": [{"id": "gpt-4o"}, {"id": "deepseek-chat"}, {"id": "gpt-4o"}]})), ["gpt-4o", "deepseek-chat"]);
+        assert_eq!(models_of(&json!({"models": [{"name": "llama3"}, {"id": "qwen"}]})), ["llama3", "qwen"]);
+        assert_eq!(models_of(&json!(["a", {"id": "b"}])), ["a", "b"]);
+        assert!(models_of(&json!({"error": "x"})).is_empty());
+    }
+
+    #[test]
+    fn custom_names_and_their_keys() {
+        assert_eq!(custom_key_env("my-api_1"), "SAYHAND_MY_API_1_API_KEY");
+        assert!(custom_name("myapi").is_ok() && custom_name("my-api_1").is_ok());
+        for bad in ["", "openai", "DeepSeek", "live", "my.api", "我的", "a/b"] {
+            assert!(custom_name(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
