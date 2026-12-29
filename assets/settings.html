@@ -486,7 +486,7 @@ const PAGES = {
       el("div", { class: "form", style: "overflow-y:auto;min-height:0;flex:0 1 auto;scrollbar-width:thin" },
         field("cname", input("name", "myapi")),
         pick("proto", f.api, [["openai", "OpenAI"], ["deepseek", "DeepSeek"]], (v) => { f.api = v; }),
-        field("curl", input("url", "https://api.example.com/v1")),
+        field("curl", input("url", "https" + "://api.example.com/v1")),
         field("cmodel", [input("model", "gpt-4o"), getBtn]),
         field("ckey", input("key", savedKey() ? w("csaved") : "API Key", "password")),
         pick("ctranscribe", f.transcribe, [["custom", w("self")], ["openai", "OpenAI"], ["deepseek", "DeepSeek"]], (v) => { f.transcribe = v; }),
