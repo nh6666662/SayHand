@@ -161,7 +161,7 @@ button.row:active kbd,.keys.new kbd{transform:translateY(2px);box-shadow:0 0 0 1
 const NAMES = { deepseek: "DeepSeek", api: "OpenAI API" };
 const WORDS = {
   zh: {
-    custom: "自定义 API", proto: "协议", cname: "名称", curl: "地址", cmodel: "模型", ckey: "API Key", getModels: "获取模型", fetching: "获取中…", noModels: "没有可用的模型", ctranscribe: "语音识别", ctalk: "说话方式", self: "自定义", ctmodel: "转写模型", get: "获取", cdefault: "留空用默认", save: "保存", csaved: "已保存，留空保持不变",
+    custom: "自定义 API", proto: "协议", cname: "名称", curl: "地址", cmodel: "模型", ckey: "API Key", getModels: "获取模型", fetching: "获取中…", noModels: "没有可用的模型", ctranscribe: "语音识别", ctalk: "说话方式", self: "自定义", ctmodel: "转写模型", cturl: "转写地址", csame: "留空同聊天地址", get: "获取", cdefault: "留空用默认", save: "保存", csaved: "已保存，留空保持不变",
     plan: "ChatGPT 订阅", switchPlan: "更换账号或工作区", next: "继续", skip: "跳过", start: "开始", back: "返回", done: "完成", cancel: "取消", later: "稍后",
     connect: "连接", connecting: "正在连接…", connected: "已连接", connectTitle: "连接账号", getKey: "获取 API Key", paste: "粘贴", privacy: "隐私", browser: "在浏览器中继续", plango: "使用 ChatGPT 继续", planok: "已连接 ChatGPT 订阅", usage: "管理用量", swap: "更换 API Key", cut: "断开连接", out: "退出登录", balance: "余额",
     model: "模型", speed: "速度", normal: "普通", quick: "快速", pointer: "鼠标速度", slow: "慢", fast: "快", language: "语言", prefs: "偏好", account: "账号", reset: "恢复默认", resetSure: "恢复默认设置？", restore: "恢复", restored: "已恢复", agent: "让 AI 帮你改", copied: "已复制",
@@ -171,7 +171,7 @@ const WORDS = {
     ideas: [["干活更积极", "干活更积极"], ["少说话", "少说话"], ["多等我确认", "多等我确认，动手前先问我"], ["主要教我怎么做", "主要教我怎么做，不要替我操作"], ["默认用…浏览器", "默认用 … 浏览器"]],
   },
   en: {
-    custom: "Custom API", proto: "Protocol", cname: "Name", curl: "Base URL", cmodel: "Model", ckey: "API Key", getModels: "Get models", fetching: "Fetching…", noModels: "No models available", ctranscribe: "Speech", ctalk: "Talking", self: "Custom", ctmodel: "STT model", get: "Get", cdefault: "empty: default", save: "Save", csaved: "saved: leave empty to keep",
+    custom: "Custom API", proto: "Protocol", cname: "Name", curl: "Base URL", cmodel: "Model", ckey: "API Key", getModels: "Get models", fetching: "Fetching…", noModels: "No models available", ctranscribe: "Speech", ctalk: "Talking", self: "Custom", ctmodel: "STT model", cturl: "STT URL", csame: "empty: same as chat", get: "Get", cdefault: "empty: default", save: "Save", csaved: "saved: leave empty to keep",
     plan: "ChatGPT plan", switchPlan: "Switch account or workspace", next: "Continue", skip: "Skip", start: "Start", back: "Back", done: "Done", cancel: "Cancel", later: "Later",
     connect: "Connect", connecting: "Connecting…", connected: "Connected", connectTitle: "Connect an account", getKey: "Get an API key", paste: "Paste", privacy: "Privacy", browser: "Continue in your browser", plango: "Continue with ChatGPT", planok: "ChatGPT plan connected", usage: "Manage usage", swap: "Change API key", cut: "Disconnect", out: "Sign out", balance: "Balance",
     model: "Model", speed: "Speed", normal: "Normal", quick: "Fast", pointer: "Pointer speed", slow: "Slow", fast: "Fast", language: "Language", prefs: "Preferences", account: "Account", reset: "Restore defaults", resetSure: "Restore defaults?", restore: "Restore", restored: "Restored", agent: "Let your AI change it", copied: "Copied",
@@ -425,9 +425,9 @@ const PAGES = {
 
   custom: () => {
     const c = state.custom || {};
-    const f = view.custom || (view.custom = { name: c.on ? c.name : "", api: c.on ? c.api : "openai", url: c.on ? c.url : "", model: c.on ? c.model : "", key: "", transcribe: c.transcribe || "custom", transcribe_model: c.transcribe_model || "", live: c.live || "key" });
+    const f = view.custom || (view.custom = { name: c.on ? c.name : "", api: c.on ? c.api : "openai", url: c.on ? c.url : "", model: c.on ? c.model : "", key: "", transcribe: c.transcribe || "custom", transcribe_model: c.transcribe_model || "", transcribe_url: c.transcribe_url || "", live: c.live || "key" });
     const savedKey = () => c.on && c.has_key && f.name.trim().toLowerCase() === (c.name || "").toLowerCase();
-    const payload = () => ({ name: f.name.trim(), api: f.api, url: f.url.trim(), model: f.model.trim(), key: f.key.trim(), transcribe: f.transcribe, transcribe_model: f.transcribe_model.trim(), live: f.live });
+    const payload = () => ({ name: f.name.trim(), api: f.api, url: f.url.trim(), model: f.model.trim(), key: f.key.trim(), transcribe: f.transcribe, transcribe_model: f.transcribe_model.trim(), transcribe_url: f.transcribe_url.trim(), live: f.live });
     const ready = () => f.name.trim() !== "" && f.url.trim() !== "" && f.model.trim() !== "" && (f.key.trim() !== "" || savedKey()) && !view.busy;
     const send = () => {
       if (!ready()) return;
@@ -454,13 +454,14 @@ const PAGES = {
     };
     const getBtn = el("button", { class: "txt", id: "c-models", onclick: fetch }, w(view.fetching ? "fetching" : "getModels"));
     getBtn.disabled = f.url.trim() === "" || view.busy || view.fetching;
+    const turl = () => f.transcribe_url.trim() || f.url.trim();
     const fetchT = () => {
       if (view.tfetching || view.busy || f.transcribe !== "custom") return;
-      if (f.url.trim() === "") { view.tmodelsErr = w("curl"); return draw(); }
+      if (turl() === "") { view.tmodelsErr = w("curl"); return draw(); }
       view.tfetching = true;
       view.tmodels = null;
       view.tmodelsErr = "";
-      tell("tmodels", { url: f.url.trim(), key: f.key.trim() });
+      tell("tmodels", { url: turl(), key: f.key.trim() });
       draw();
     };
     const tBtn = el("button", { class: "txt", id: "c-tmodels", onclick: fetchT }, w(view.tfetching ? "fetching" : "get"));
@@ -468,9 +469,9 @@ const PAGES = {
       button.disabled = !ready();
       saveBtn.disabled = !ready();
       getBtn.disabled = f.url.trim() === "" || view.busy || view.fetching;
-      tBtn.disabled = f.url.trim() === "" || f.transcribe !== "custom" || view.busy || view.tfetching;
+      tBtn.disabled = turl() === "" || f.transcribe !== "custom" || view.busy || view.tfetching;
     };
-    tBtn.disabled = f.url.trim() === "" || f.transcribe !== "custom" || view.busy || view.tfetching;
+    tBtn.disabled = turl() === "" || f.transcribe !== "custom" || view.busy || view.tfetching;
     const input = (k, ph, type = "text", off = false, property = k) => el("input", { id: "c-" + k, type, value: f[property], placeholder: ph, "aria-label": w("c" + k), autocomplete: "off", spellcheck: "false", disabled: view.busy || off, oninput: (ev) => { f[property] = ev.target.value; sync(); }, onkeydown: (ev) => ev.key === "Enter" && !ev.isComposing && send() });
     const field = (label, node) => el("div", { class: "field" }, el("span", { class: "tag" }, w(label)), node);
     const pick = (label, value, options, set) => el("div", { class: "field" }, el("span", { class: "tag" }, w(label)),
@@ -490,6 +491,7 @@ const PAGES = {
         field("cmodel", [input("model", "gpt-4o"), getBtn]),
         field("ckey", input("key", savedKey() ? w("csaved") : "API Key", "password")),
         pick("ctranscribe", f.transcribe, [["custom", w("self")], ["openai", "OpenAI"], ["deepseek", "DeepSeek"]], (v) => { f.transcribe = v; }),
+        field("cturl", input("turl", w("csame"), "text", f.transcribe !== "custom", "transcribe_url")),
         field("ctmodel", [input("tmodel", w("cdefault"), "text", f.transcribe !== "custom", "transcribe_model"), tBtn]),
         view.tmodelsErr && el("p", { class: "bad", id: "c-tmodels-err", role: "alert" }, view.tmodelsErr),
         tlist,

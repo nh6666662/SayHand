@@ -281,6 +281,7 @@ impl Accounts {
                 "model": if own { cfg.provider.model.as_str() } else { "" },
                 "transcribe": voice_now,
                 "transcribe_model": if own { cfg.provider.transcribe_model.as_deref().unwrap_or("") } else { "" },
+                "transcribe_url": if own && voice_now == "custom" { cfg.provider.transcribe_url.as_deref().unwrap_or("") } else { "" },
                 "live": if cfg.provider.live.trim().is_empty() { "key" } else { "open" },
                 "has_key": own && cfg.key(&cfg.provider.key_env).is_ok(),
             },
@@ -368,7 +369,7 @@ impl Accounts {
     }
 
     /// Connect a provider the user has named: keep its key, write it into the settings and use it.
-    pub async fn connect_custom(&self, name: &str, api: &str, url: &str, model: &str, key: &str, transcribe: &str, transcribe_model: &str, live: &str, verify: bool) -> Result<(), String> {
+    pub async fn connect_custom(&self, name: &str, api: &str, url: &str, model: &str, key: &str, transcribe: &str, transcribe_model: &str, transcribe_url: &str, live: &str, verify: bool) -> Result<(), String> {
         let name = name.trim().to_ascii_lowercase();
         let (api, url, model, key) = (api.trim(), url.trim().trim_end_matches('/'), model.trim(), key.trim());
         let api = Api::named(api).ok_or_else(|| t("协议应为 openai 或 deepseek", "Protocol must be openai or deepseek"))?;
@@ -402,8 +403,10 @@ impl Accounts {
             (Some(Api::DeepSeek), Api::DeepSeek) => (DEEPSEEK_URL, "DEEPSEEK_API_KEY"),
             _ => ("", ""),
         };
-        // a model to write speech down with is for the provider's own speech service only
-        let voice_model = if official.is_none() { transcribe_model.trim() } else { "" };
+        // a model/address of its own for writing speech down is for the provider's own speech service only
+        let own_voice = official.is_none();
+        let voice_model = if own_voice { transcribe_model.trim() } else { "" };
+        let voice_url = if own_voice { transcribe_url.trim() } else { voice_url };
         let current = self.config();
         // Keep the spelling of an existing section and its key variable. Otherwise a case-only change can create a second provider and the
         // old key_env is used again; a manually configured key_env must not be replaced by a new derived name either.
