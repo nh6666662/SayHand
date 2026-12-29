@@ -89,6 +89,8 @@ DeepSeek only:
 
 Choose any name and write `[provider.<name>]` with `api = "openai"` or `"deepseek"` for the protocol. What you leave out is taken from that protocol's defaults. `price = { input = , cached = , written = , output = }` is in USD per million tokens and only serves to estimate the cost. Then set `[model] provider` to that name. Its prompts are in `prompts\<name>\`.
 
+For a custom provider's own speech service, `transcribe_model` chooses its transcription model and takes precedence over `[transcribe.<api>] model`. `transcribe_url` and `transcribe_key_env` can select a separate speech address and key. A custom gateway can also be configured with `url`, `model`, and `key_env` in `[transcribe.<api>]`. Custom HTTP gateways use Whisper's `model`, optional `language`, and `prompt` fields; the official service keeps its `languages[]`/`keywords[]` fields. `transcribe_streaming_model` is the optional realtime model; `""` disables realtime and uses the whole-recording request at every pause. A custom HTTP service does not enable realtime merely because the delivered global section names one; choose a realtime model explicitly if the gateway supports it.
+
 ### [live]
 
 When it starts to act. "Just talk" means: only when `live` is not empty.
@@ -107,6 +109,7 @@ When it starts to act. "Just talk" means: only when `live` is not empty.
 
 ### [transcribe.openai] and [transcribe.deepseek]
 
+- `url`, `key_env`: optional custom speech address and key-variable name; without them, the provider's own address and key are used.
 - `streaming_model` (`"gpt-live-transcribe"`): writes while the user speaks. `""`: write at every pause instead.
 - `streaming_delay` (`"low"`): `minimal`, `low`, `medium`, `high`, `xhigh`. Less is quicker and mishears more.
 - `model` (`"gpt-transcribe"`): writes down a whole recording when the other one fails.

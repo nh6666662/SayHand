@@ -471,7 +471,7 @@ const PAGES = {
       tBtn.disabled = f.url.trim() === "" || f.transcribe !== "custom" || view.busy || view.tfetching;
     };
     tBtn.disabled = f.url.trim() === "" || f.transcribe !== "custom" || view.busy || view.tfetching;
-    const input = (k, ph, type = "text", off = false) => el("input", { id: "c-" + k, type, value: f[k], placeholder: ph, "aria-label": w("c" + k), autocomplete: "off", spellcheck: "false", disabled: view.busy || off, oninput: (ev) => { f[k] = ev.target.value; sync(); }, onkeydown: (ev) => ev.key === "Enter" && !ev.isComposing && send() });
+    const input = (k, ph, type = "text", off = false, property = k) => el("input", { id: "c-" + k, type, value: f[property], placeholder: ph, "aria-label": w("c" + k), autocomplete: "off", spellcheck: "false", disabled: view.busy || off, oninput: (ev) => { f[property] = ev.target.value; sync(); }, onkeydown: (ev) => ev.key === "Enter" && !ev.isComposing && send() });
     const field = (label, node) => el("div", { class: "field" }, el("span", { class: "tag" }, w(label)), node);
     const pick = (label, value, options, set) => el("div", { class: "field" }, el("span", { class: "tag" }, w(label)),
       el("div", { class: "seg", role: "group", "aria-label": w(label), style: `--n:${options.length}` },
@@ -490,7 +490,7 @@ const PAGES = {
         field("cmodel", [input("model", "gpt-4o"), getBtn]),
         field("ckey", input("key", savedKey() ? w("csaved") : "API Key", "password")),
         pick("ctranscribe", f.transcribe, [["custom", w("self")], ["openai", "OpenAI"], ["deepseek", "DeepSeek"]], (v) => { f.transcribe = v; }),
-        field("ctmodel", [input("tmodel", w("cdefault"), "text", f.transcribe !== "custom"), tBtn]),
+        field("ctmodel", [input("tmodel", w("cdefault"), "text", f.transcribe !== "custom", "transcribe_model"), tBtn]),
         view.tmodelsErr && el("p", { class: "bad", id: "c-tmodels-err", role: "alert" }, view.tmodelsErr),
         tlist,
         pick("ctalk", f.live, [["key", w("key")], ["open", w("open")]], (v) => { f.live = v; }),

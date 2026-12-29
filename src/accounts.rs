@@ -202,13 +202,15 @@ impl Accounts {
         Config::load(&self.0.settings(), None, None).unwrap_or_else(|_| Config::delivered()).beside(&self.0.0)
     }
 
-    /// The saved key of a custom provider in use, for listing its models from the form when the key is left empty.
+    /// The key of a custom provider in use, for listing its models from the form when the key is left empty. Use the same lookup as the
+    /// program itself: a key saved in the window, an environment variable, or the .env file all count. It stays inside the program and is
+    /// never returned to the page.
     pub fn saved_custom_key(&self) -> String {
         let cfg = self.config();
         if Api::named(&cfg.provider.name).is_some() {
             return String::new();
         }
-        Safe::usual().and_then(|s| s.get(&cfg.provider.key_env)).unwrap_or_default()
+        cfg.key(&cfg.provider.key_env).map(|k| k.as_str().to_string()).unwrap_or_default()
     }
 
     /// The account in use is there.
@@ -402,11 +404,15 @@ impl Accounts {
         };
         // a model to write speech down with is for the provider's own speech service only
         let voice_model = if official.is_none() { transcribe_model.trim() } else { "" };
-        let key_env = custom_key_env(&name);
+        let current = self.config();
+        // Keep the spelling of an existing section and its key variable. Otherwise a case-only change can create a second provider and the
+        // old key_env is used again; a manually configured key_env must not be replaced by a new derived name either.
+        let section_name = current.provider_section(&name).unwrap_or_else(|| name.clone());
+        let key_env = current.provider_key_env(&section_name).unwrap_or_else(|| custom_key_env(&name));
         // an empty key keeps the one already saved under this name, so settings can change without typing it again
-        let kept = if key.is_empty() { Some(self.config().key(&key_env).map_err(|_| t("请先填写 API Key", "Fill in the API key first").to_string())?) } else { None };
+        let kept = if key.is_empty() { Some(current.key(&key_env).map_err(|_| t("请先填写 API Key", "Fill in the API key first").to_string())?) } else { None };
         let fresh = if key.is_empty() { None } else { Some(Key::from(&key_env, key).map_err(|_| t(BAD_KEY.0, BAD_KEY.1))?) };
-        let section = format!("provider.{name}");
+        let section = format!("provider.{section_name}");
         let lines: Lines = vec![
             (section.clone(), "api", text(api.name())),
             (section.clone(), "auth", text("api_key")),
@@ -418,7 +424,7 @@ impl Accounts {
             (section.clone(), "transcribe_key_env", text(voice_key_env)),
             (section.clone(), "transcribe_model", text(voice_model)),
             (section.clone(), "live", text(live_value)),
-            ("model".into(), "provider", text(&name)),
+            ("model".into(), "provider", text(&section_name)),
         ];
         let path = self.0.settings();
         let mut all = read_text(&path).map_err(|e| format!("{e:#}"))?;
@@ -426,7 +432,7 @@ impl Accounts {
             all = with_line(&all, at.as_str(), *k, v.as_str())?;
         }
         // the file is only written when the program can read it back and the key is taken
-        let cfg = Config::from_text(&all).map_err(|e| format!("{e:#}"))?;
+        let cfg = Config::from_text(&all).map_err(|e| format!("{e:#}"))?.beside(&self.0.0);
         let p = cfg.named(&name)?;
         let has = Has::of(&cfg);
         if official == Some(Api::OpenAi) && !has.api {
@@ -670,6 +676,10 @@ mod tests {
     #[test]
     fn custom_names_and_their_keys() {
         assert_eq!(custom_key_env("my-api_1"), "SAYHAND_MY_API_1_API_KEY");
+        assert_eq!(custom_key_env("MyApi"), custom_key_env("myapi"));
+        let c = Config::from_text("[provider.MyApi]\napi = \"openai\"\nurl = \"https://example.com/v1\"\nkey_env = \"MY_API_KEY\"\nmodel = \"chat\"\ntranscribe = \"openai\"\n[model]\nprovider = \"myapi\"\n").unwrap();
+        assert_eq!(c.provider_section("myapi").as_deref(), Some("MyApi"));
+        assert_eq!(c.provider_key_env("myapi").as_deref(), Some("MY_API_KEY"));
         assert!(custom_name("myapi").is_ok() && custom_name("my-api_1").is_ok());
         for bad in ["", "openai", "DeepSeek", "live", "my.api", "我的", "a/b"] {
             assert!(custom_name(bad).is_err(), "{bad}");

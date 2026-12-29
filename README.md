@@ -173,7 +173,7 @@ API key 按用量收费，和 ChatGPT 订阅分开计算，账户里要有余额
 3. 注册表中的用户环境变量，刚设置的变量不用重开终端
 4. `settings.toml` 旁边的 `.env` 文件，格式见 [.env.example](.env.example)
 
-`settings.toml` 不接受 key。
+`settings.toml` 不接受 key。新建自定义服务商 `myapi` 时，Key 保存在 `SAYHAND_MYAPI_API_KEY` 对应的加密文件中；编辑已有 Provider 会复用其 `key_env`。保存后在自定义 API 页面留空 Key 即可继续使用。
 
 </details>
 
