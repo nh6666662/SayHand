@@ -94,7 +94,7 @@ pub fn wav(sound: &[i16]) -> Vec<u8> {
 const BOUNDARY: &str = "----form-7d1f0c52a94be36880";
 
 /// A form with these fields and the recording as its file.
-fn form(fields: &[(&str, &str)], file: &[u8]) -> Vec<u8> {
+fn form(fields: &[(String, String)], file: &[u8]) -> Vec<u8> {
     let mut b = vec![];
     for (name, value) in fields {
         // a line break would end the field too early
@@ -108,16 +108,32 @@ fn form(fields: &[(&str, &str)], file: &[u8]) -> Vec<u8> {
 }
 
 /// Where this service is asked, and the fields that go along with the recording.
-fn request(to: &Transcribe) -> (String, Vec<(&str, &str)>) {
+fn request(to: &Transcribe) -> (String, Vec<(String, String)>) {
+    let field = |name: &str, value: &str| (name.to_string(), value.to_string());
     match to.api {
         Api::OpenAi => {
-            let mut fields = vec![("model", to.model.as_str())];
-            fields.extend(to.languages.iter().map(|l| ("languages[]", l.as_str())));
-            fields.extend(to.keywords.iter().map(|k| ("keywords[]", k.as_str())));
+            let mut fields = vec![field("model", &to.model)];
+            if to.custom_http {
+                // Whisper and most OpenAI-compatible gateways take one `language` and a string `prompt`. The official
+                // gpt-transcribe service uses languages[]/keywords[] instead; sending those names to another gateway can make
+                // the upstream reject the whole request. With several expected languages, leave language out so it detects.
+                if to.languages.len() == 1 {
+                    fields.push(field("language", &to.languages[0]));
+                }
+                if !to.keywords.is_empty() {
+                    fields.push(field("prompt", &to.keywords.join(", ")));
+                }
+            } else {
+                fields.extend(to.languages.iter().map(|l| field("languages[]", l)));
+                fields.extend(to.keywords.iter().map(|k| field("keywords[]", k)));
+            }
             (at(&to.url, "audio/transcriptions"), fields)
         }
-        // nothing can be chosen there
-        Api::DeepSeek => (at(&to.url, "v1/tools/asr"), vec![]),
+        // A custom base URL commonly already ends in /v1. Do not turn it into /v1/v1/tools/asr.
+        Api::DeepSeek => {
+            let path = if to.url.trim_end_matches('/').ends_with("/v1") { "tools/asr" } else { "v1/tools/asr" };
+            (at(&to.url, path), vec![])
+        },
     }
 }
 
@@ -290,7 +306,7 @@ pub mod tests {
     }
 
     pub fn to(api: Api, url: &str) -> Transcribe {
-        Transcribe { api, model: "m1".into(), url: url.into(), key_env: String::new(), languages: vec!["zh".into(), "en".into()], keywords: vec!["记事本".into()], usd_per_hour: 3.6, streaming_model: String::new(), streaming_delay: "low".into(), streaming_usd_per_hour: 3.6 }
+        Transcribe { api, custom_http: false, model: "m1".into(), url: url.into(), key_env: String::new(), languages: vec!["zh".into(), "en".into()], keywords: vec!["记事本".into()], usd_per_hour: 3.6, streaming_model: String::new(), streaming_delay: "low".into(), streaming_usd_per_hour: 3.6 }
     }
 
     struct Desk {
@@ -354,6 +370,15 @@ pub mod tests {
         assert_eq!(j(&["打开记事本，", " 然后写 hello", "world。", "", "好了"]), "打开记事本，然后写 hello world。好了");
     }
 
+    #[test]
+    fn a_deepseek_base_url_may_already_contain_v1() {
+        let (url, fields) = request(&to(Api::DeepSeek, "https://example.com/v1/"));
+        assert_eq!(url, "https://example.com/v1/tools/asr");
+        assert!(fields.is_empty());
+        let (url, _) = request(&to(Api::DeepSeek, "https://example.com"));
+        assert_eq!(url, "https://example.com/v1/tools/asr");
+    }
+
     #[tokio::test]
     async fn deepseek_gets_only_the_recording() {
         let d = desk("deepseek");
@@ -378,6 +403,23 @@ pub mod tests {
         for part in ["name=\"model\"\r\n\r\nm1\r\n", "name=\"languages[]\"\r\n\r\nzh\r\n", "name=\"languages[]\"\r\n\r\nen\r\n", "name=\"keywords[]\"\r\n\r\n记事本\r\n"] {
             assert!(q.fields.contains(part), "{part}: {}", q.fields);
         }
+    }
+
+    #[tokio::test]
+    async fn a_custom_openai_service_uses_whisper_fields() {
+        let d = desk("custom-http");
+        let (url, mut got) = stand_in(|_, _| (200, r#"{"text":"打开记事本"}"#.into())).await;
+        let text = format!("[transcribe.openai]\nurl = \"{url}\"\nkey_env = \"K\"\nmodel = \"m1\"\n");
+        let mut config = crate::config::Config::from_text(&text).unwrap().transcriber().unwrap();
+        assert!(config.custom_http);
+        config.languages = vec!["zh".into()];
+        config.keywords = vec!["记事本".into(), "SayHand".into()];
+        let s = Transcriber::new(config, Key::fake("k")).unwrap();
+        assert_eq!(s.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap(), "打开记事本");
+        let q = got.recv().await.unwrap();
+        assert!(q.fields.contains("name=\"language\"\r\n\r\nzh\r\n"), "{}", q.fields);
+        assert!(q.fields.contains("name=\"prompt\"\r\n\r\n记事本, SayHand\r\n"), "{}", q.fields);
+        assert!(!q.fields.contains("languages[]") && !q.fields.contains("keywords[]"), "{}", q.fields);
     }
 
     #[tokio::test]

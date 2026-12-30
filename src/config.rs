@@ -285,6 +285,9 @@ lines!(TranscribeLines { model: String, streaming_model: String, streaming_delay
 #[derive(Clone, Debug)]
 pub struct Transcribe {
     pub api: Api,
+    /// An OpenAI-compatible HTTP speech service at a custom address. It uses the usual Whisper form fields, not the official service's
+    /// model-specific fields.
+    pub custom_http: bool,
     pub model: String,
     pub url: String,
     pub key_env: String,
@@ -407,6 +410,18 @@ impl Config {
         Ok(self)
     }
 
+    /// The spelling of an existing provider section. Provider names are matched case-insensitively, so saving a form must not create a
+    /// second section that differs only by case.
+    pub fn provider_section(&self, name: &str) -> Option<String> {
+        self.providers.iter().find(|(n, _)| n.trim().eq_ignore_ascii_case(name)).map(|(n, _)| n.trim().to_string())
+    }
+
+    /// The key variable explicitly written for a provider, if it has one. Saving the custom-provider form must reuse it rather than
+    /// silently switching to a different key file.
+    pub fn provider_key_env(&self, name: &str) -> Option<String> {
+        self.providers.iter().find(|(n, _)| n.trim().eq_ignore_ascii_case(name)).and_then(|(_, l)| l.key_env.clone()).filter(|s| !s.trim().is_empty())
+    }
+
     /// What is written down about this provider, completed by what the program is delivered with.
     pub fn named(&self, name: &str) -> Result<Provider, String> {
         let name = name.trim();
@@ -492,26 +507,47 @@ impl Config {
         let l = self.transcribe.iter().find(|(n, _)| n.trim().eq_ignore_ascii_case(name)).map(|(_, l)| l.clone()).unwrap_or_default();
         let same = self.provider.api == api;
         let home = if same { self.provider.clone() } else { self.named(api.name())? };
-        // a named provider can still have OpenAI's or DeepSeek's own service write down what is said, at their own address and with their own key
-        let (home_url, home_key) = if same {
-            (self.provider.transcribe_url.clone().unwrap_or_else(|| home.url.clone()), self.provider.transcribe_key_env.clone().unwrap_or_else(|| home.key_env.clone()))
-        } else {
-            (home.url, home.key_env)
-        };
+        // A named provider's own HTTP service is not necessarily OpenAI's realtime service. The global [transcribe] section must not
+        // replace its model: the delivered file always contains a model there, which would otherwise win over the model chosen in the
+        // custom-provider window. Explicit provider address/key settings win over the global section. If the global section names an
+        // address or key too, that is an explicit override and remains useful for a separately configured speech endpoint.
+        let custom = Api::named(&self.provider.name).is_none();
+        let global_url = l.url.clone().filter(|s| !s.trim().is_empty());
+        let global_key = l.key_env.clone().filter(|s| !s.trim().is_empty());
+        let own_service = custom && same && self.provider.transcribe_url.is_none() && global_url.is_none() && global_key.is_none();
         let (default_model, usd, default_streaming) = if api == Api::OpenAi { ("gpt-transcribe", 0.27, "gpt-live-transcribe") } else { ("asr", 0.058, "") };
-        let model = l.model.or_else(|| same.then(|| self.provider.transcribe_model.clone()).flatten()).unwrap_or(default_model.into());
-        let streaming = match l.streaming_model {
+        let own_url = self.provider.transcribe_url.clone();
+        let own_key = self.provider.transcribe_key_env.clone();
+        let custom_endpoint = own_url.is_some() || global_url.is_some();
+        let home_url = own_url.clone().unwrap_or_else(|| home.url.clone());
+        let home_key = own_key.clone().unwrap_or_else(|| home.key_env.clone());
+        let url = own_url
+            .or_else(|| if own_service { None } else { global_url })
+            .unwrap_or(home_url);
+        let key_env = own_key
+            .or_else(|| if own_service { None } else { global_key })
+            .unwrap_or(home_key);
+        let official_url = if api == Api::OpenAi { OPENAI_URL } else { DEEPSEEK_URL };
+        // The realtime endpoint is a different API. Only the official service implies it; a custom HTTP gateway does not. A provider
+        // URL used as a proxy keeps the official fields unless a speech endpoint was explicitly configured.
+        let custom_http = url.trim_end_matches('/') != official_url && (custom || custom_endpoint);
+        // The provider-specific setting is the most specific one. In particular, it has to come before [transcribe.<api>].model.
+        let model = self.provider.transcribe_model.clone().or_else(|| l.model.clone()).unwrap_or_else(|| default_model.into());
+        let global_streaming = l.streaming_model.clone().unwrap_or_else(|| default_streaming.into());
+        let streaming = match self.provider.transcribe_streaming_model.clone() {
+            // Some("") is an explicit choice: use the whole-recording request at every pause.
             Some(m) => m,
-            None if same && self.provider.transcribe_streaming_model.is_some() => self.provider.transcribe_streaming_model.clone().unwrap_or_default(),
-            // a provider that names its own model for the whole recording is not asked for the streaming one unless it names that too
-            None if same && self.provider.transcribe_model.is_some() => String::new(),
-            None => default_streaming.into(),
+            // The delivered realtime model belongs to the official service. A custom HTTP gateway needs an explicit realtime model;
+            // a non-default value in the global section is such an explicit choice.
+            None if global_streaming.as_str() == default_streaming && (custom_http || (custom && same && self.provider.transcribe_model.is_some())) => String::new(),
+            None => global_streaming,
         };
         Ok(Transcribe {
             api,
+            custom_http,
             model,
-            url: l.url.unwrap_or(home_url),
-            key_env: l.key_env.unwrap_or(home_key),
+            url,
+            key_env,
             languages: l.languages.unwrap_or_default(),
             keywords: l.keywords.unwrap_or_default(),
             usd_per_hour: l.usd_per_hour.unwrap_or(usd),
@@ -621,25 +657,30 @@ struct Entry {
     on: bool,
 }
 
-fn entries(text: &str) -> Vec<Entry> {
-    // the names down to the first value, or to the end of a header
-    fn down(mut t: Table) -> Option<(Vec<String>, Option<Value>)> {
-        let mut path = vec![];
-        loop {
-            let (k, v) = t.into_iter().next()?;
-            path.push(k);
-            match v {
-                Value::Table(inner) if inner.is_empty() => return Some((path, None)),
-                Value::Table(inner) if inner.len() == 1 => t = inner,
-                v => return Some((path, Some(v))),
-            }
+/// The names down to the first value, or to the end of a header.
+fn down(mut t: Table) -> Option<(Vec<String>, Option<Value>)> {
+    let mut path = vec![];
+    loop {
+        let (k, v) = t.into_iter().next()?;
+        path.push(k);
+        match v {
+            Value::Table(inner) if inner.is_empty() => return Some((path, None)),
+            Value::Table(inner) if inner.len() == 1 => t = inner,
+            v => return Some((path, Some(v))),
         }
     }
+}
+
+fn parsed_line(text: &str) -> Option<(Vec<String>, Option<Value>)> {
+    toml::from_str(text).ok().and_then(down)
+}
+
+fn entries(text: &str) -> Vec<Entry> {
     let mut section = vec![];
     let mut all = vec![];
     for (line, l) in text.lines().enumerate() {
         let (l, on) = l.strip_prefix("# ").map_or((l, true), |l| (l, false));
-        match toml::from_str(l).ok().and_then(down) {
+        match parsed_line(l) {
             Some((path, None)) if on => section = path,
             Some((path, Some(value))) => all.push(Entry { line, path: [section.clone(), path].concat(), value, on }),
             _ => {}
@@ -683,6 +724,7 @@ pub fn as_they_talk(own: &str, old: &str, new: String) -> Result<String, String>
 /// written in the file.
 pub fn with_line(own: &str, section: &str, key: &str, value: &str) -> Result<String, String> {
     let path: Vec<&str> = section.split('.').chain([key]).collect();
+    let section_path: Vec<String> = section.split('.').map(String::from).collect();
     let mut text: Vec<String> = own.lines().map(String::from).collect();
     let new = format!("{key} = {value}");
     if let Some(e) = entries(own).iter().find(|e| e.on && e.path == path) {
@@ -691,7 +733,9 @@ pub fn with_line(own: &str, section: &str, key: &str, value: &str) -> Result<Str
         let remark = old.find(" #").map(|i| old[i + 1..].to_string());
         let at = old.find(" #").map_or(0, |i| old[..i + 1].chars().count());
         text[e.line] = remark.map_or(new.clone(), |r| format!("{new:<w$}{r}", w = at.max(new.len() + 1)));
-    } else if let Some(i) = text.iter().position(|l| l.split('#').next().unwrap_or("").trim() == format!("[{section}]")) {
+    } else if let Some(i) = text.iter().position(|l| {
+        l.trim_start().starts_with('[') && parsed_line(l).is_some_and(|(p, value)| value.is_none() && p.as_slice() == section_path.as_slice())
+    }) {
         text.insert(i + 1, new);
     } else {
         text.extend([String::new(), format!("[{section}]"), new]);
@@ -815,6 +859,16 @@ mod tests {
     }
 
     #[test]
+    fn adding_a_line_to_a_quoted_section_does_not_create_a_duplicate() {
+        let own = "[model]\nprovider = \"cheap\"\n[provider.\"cheap\"]\napi = \"openai\"\nurl = \"https://x/v1\"\nkey_env = \"CHEAP_KEY\"\nmodel = \"m\"\n";
+        let changed = with_line(own, "provider.cheap", "transcribe_model", "\"whisper-1\"").unwrap();
+        assert_eq!(changed.matches("[provider.\"cheap\"]").count(), 1);
+        assert!(!changed.contains("[provider.cheap]"));
+        let c = read(&changed).unwrap();
+        assert_eq!(c.provider.transcribe_model.as_deref(), Some("whisper-1"));
+    }
+
+    #[test]
     fn one_line_changes_the_provider_and_everything_that_goes_with_it() {
         let c = read("[model]\nprovider = \"deepseek\"").unwrap();
         assert_eq!((c.provider.name.as_str(), c.provider.model.as_str(), c.provider.at("responses").as_str()), ("deepseek", "deepseek-flash", "https://api.deepseek.com/responses"));
@@ -890,6 +944,7 @@ mod tests {
         let c = read(base).unwrap();
         let s = c.transcriber().unwrap();
         assert_eq!((s.url.as_str(), s.key_env.as_str()), ("https://x/v1", "CHEAP_KEY"));
+        assert!(s.custom_http);
         // a model of its own for writing speech down, with no streaming model that a relay would not know
         let c = read(&format!("{base}transcribe_model = \"codex/codex-transcribe\"\n")).unwrap();
         let s = c.transcriber().unwrap();
@@ -898,6 +953,7 @@ mod tests {
         let c = read(&format!("{base}transcribe = \"openai\"\ntranscribe_url = \"{OPENAI_URL}\"\ntranscribe_key_env = \"OPENAI_API_KEY\"\n")).unwrap();
         let s = c.transcriber().unwrap();
         assert_eq!((s.url.as_str(), s.key_env.as_str()), (OPENAI_URL, "OPENAI_API_KEY"));
+        assert!(!s.custom_http);
         // and the always-on model goes the same way as the named provider itself
         let c = read(&format!("{base}live = \"gpt-live-1.2\"\n")).unwrap();
         let l = c.duplex().unwrap();
@@ -913,6 +969,59 @@ mod tests {
         let c = read(&format!("{d}transcribe = \"deepseek\"\ntranscribe_url = \"{DEEPSEEK_URL}\"\ntranscribe_key_env = \"DEEPSEEK_API_KEY\"\n")).unwrap();
         let s = c.transcriber().unwrap();
         assert_eq!((s.url.as_str(), s.key_env.as_str()), (DEEPSEEK_URL, "DEEPSEEK_API_KEY"));
+    }
+
+    #[test]
+    fn a_custom_transcribe_model_wins_over_the_delivered_defaults() {
+        // The delivered settings file always has [transcribe.openai].model and
+        // streaming_model. They are defaults for the built-in service, not a
+        // reason to ignore the model chosen for a named provider.
+        let text = "[model]\nprovider = \"cheap\"\n[provider.cheap]\napi = \"openai\"\nurl = \"https://custom/v1\"\nkey_env = \"CUSTOM_KEY\"\nmodel = \"chat\"\ntranscribe = \"openai\"\ntranscribe_model = \"custom/whisper\"\n[transcribe.openai]\nmodel = \"gpt-transcribe\"\nstreaming_model = \"gpt-live-transcribe\"\n";
+        let c = read(text).unwrap();
+        let s = c.transcriber().unwrap();
+        assert_eq!((s.model.as_str(), s.streaming_model.as_str()), ("custom/whisper", ""));
+        assert_eq!((s.url.as_str(), s.key_env.as_str()), ("https://custom/v1", "CUSTOM_KEY"));
+        assert!(s.custom_http);
+
+        // Even with the default model, a custom HTTP service does not opt into realtime implicitly.
+        let without_model = text.replace("transcribe_model = \"custom/whisper\"\n", "");
+        let s = read(&without_model).unwrap().transcriber().unwrap();
+        assert_eq!((s.model.as_str(), s.streaming_model.as_str()), ("gpt-transcribe", ""));
+        assert!(s.custom_http);
+
+        // An explicitly configured global endpoint is still an override, rather than a delivered default.
+        let global = text.replace("[transcribe.openai]\n", "[transcribe.openai]\nurl = \"https://global/v1\"\nkey_env = \"GLOBAL_KEY\"\n");
+        let s = read(&global).unwrap().transcriber().unwrap();
+        assert_eq!((s.url.as_str(), s.key_env.as_str()), ("https://global/v1", "GLOBAL_KEY"));
+        assert!(s.custom_http);
+
+        // The provider's explicit speech endpoint has the highest priority.
+        let text = text.replace("transcribe_model = \"custom/whisper\"", "transcribe_url = \"https://speech/v1\"\ntranscribe_key_env = \"SPEECH_KEY\"\ntranscribe_model = \"custom/whisper\"");
+        let s = read(&text).unwrap().transcriber().unwrap();
+        assert_eq!((s.url.as_str(), s.key_env.as_str()), ("https://speech/v1", "SPEECH_KEY"));
+        assert!(s.custom_http);
+
+        // Realtime is available only when the provider explicitly names it.
+        let text = text.replace("transcribe_model = \"custom/whisper\"", "transcribe_model = \"custom/whisper\"\ntranscribe_streaming_model = \"custom/realtime\"");
+        let s = read(&text).unwrap().transcriber().unwrap();
+        assert_eq!(s.streaming_model, "custom/realtime");
+    }
+
+    #[test]
+    fn a_custom_global_transcribe_endpoint_is_not_an_official_service() {
+        let text = "[transcribe.openai]\nurl = \"https://gateway/v1\"\nkey_env = \"GATEWAY_KEY\"\nmodel = \"whisper-1\"\nstreaming_model = \"gpt-live-transcribe\"\n";
+        let s = read(text).unwrap().transcriber().unwrap();
+        assert_eq!((s.url.as_str(), s.key_env.as_str(), s.model.as_str()), ("https://gateway/v1", "GATEWAY_KEY", "whisper-1"));
+        assert!(s.custom_http);
+        assert_eq!(s.streaming_model, "", "the delivered realtime model is not a gateway model");
+
+        // A realtime model explicitly chosen for the gateway is still honored.
+        let s = read(&text.replace("gpt-live-transcribe", "gateway-realtime")).unwrap().transcriber().unwrap();
+        assert_eq!(s.streaming_model, "gateway-realtime");
+
+        // Changing only the chat provider's proxy URL does not turn its official speech protocol into Whisper's.
+        let s = read("[provider.openai]\nurl = \"https://proxy/v1\"\n").unwrap().transcriber().unwrap();
+        assert!(!s.custom_http);
     }
 
     #[test]

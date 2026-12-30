@@ -41,6 +41,11 @@ impl Key {
         v
     }
 
+    /// The value for an internal request, such as fetching models from the settings window. It must never be put in a log or sent to the page.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
     /// Strip the key, and anything that looks like one, from text that came back from outside.
     pub fn redact(&self, s: &str) -> String {
         let s = s.replace(&self.0, "[key]");

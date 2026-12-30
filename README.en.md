@@ -169,7 +169,7 @@ In this order:
 3. The user environment in the registry, so a variable set a moment ago works without a new terminal
 4. A `.env` file beside `settings.toml`, see [.env.example](.env.example)
 
-`settings.toml` does not accept keys.
+`settings.toml` does not accept keys. A new custom provider named `myapi` stores its key under `SAYHAND_MYAPI_API_KEY`; editing an existing provider reuses its `key_env`. After saving, leave the key box empty on the Custom API page to reuse it.
 
 </details>
 
